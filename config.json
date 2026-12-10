@@ -1,17 +1,6 @@
 {
   "default_replicas": 3,
   "worker": {
-    "image": "./worker",
-    "args": [],
-    "env": {
-      "LOG_LEVEL": "info",
-      "WORKER_MODE": "production"
-    },
-    "work_dir": "/opt/worker",
-    "resources": {
-      "cpu_limit": 0.5,
-      "memory_limit": 536870912
-    },
     "health_check": {
       "enabled": true,
       "interval_seconds": 5,
@@ -21,7 +10,6 @@
     }
   },
   "controller": {
-    "port": 8080,
     "scale_up_threshold_rps_per_replica": 50,
     "scale_down_threshold_rps_per_replica": 10,
     "max_replicas": 20,

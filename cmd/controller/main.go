@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,552 +25,514 @@ import (
 	"my-project/internal/models"
 )
 
+const maxManualReplicas = 50
+const startupGrace = 15 * time.Second
+
+type clusterConfig struct {
+	minReplicas     int
+	maxAutoReplicas int
+	scaleUpRPS      float64
+	scaleDownRPS    float64
+	checkInterval   time.Duration
+	nodeTimeout     time.Duration
+	worker          models.ReplicaConfig
+}
+
+type replicaState struct {
+	models.ReplicaInfo
+	reported        bool
+	healthMisses    int
+	lastHealthCheck time.Time
+}
+
 type Controller struct {
 	mu           sync.RWMutex
+	reconcileMu  sync.Mutex
 	nodes        map[string]*models.NodeInfo
-	replicas     map[string]*models.ReplicaInfo
+	replicas     map[string]*replicaState
+	config       clusterConfig
+	desired      int
 	proxyTargets []*url.URL
-	proxyIndex   uint32
-	rpsCounter   uint64
-	lastRPS      uint64
-	defaultReps  int
-	s3URL        string
-	workerBin    string
-	port         int
+	proxyIndex   atomic.Uint64
+	rpsCounter   atomic.Uint64
+	client       *http.Client
 }
 
 func main() {
 	port := flag.Int("port", 8080, "Controller HTTP port")
-	defaultReplicas := flag.Int("default-replicas", 2, "Default number of replicas to maintain")
+	defaultReplicas := flag.Int("default-replicas", 2, "Minimum number of replicas to maintain")
 	s3URL := flag.String("s3-url", "", "S3/MinIO URL for worker config JSON (optional)")
-	workerBin := flag.String("worker-bin", "./worker", "Path to worker binary")
+	workerBin := flag.String("worker-bin", "./worker", "Worker name reported in replica metadata")
 	flag.Parse()
 
+	if *port < 1 || *port > 65535 || *defaultReplicas < 0 || *defaultReplicas > maxManualReplicas {
+		log.Fatal("invalid port or default replica count")
+	}
+
+	config := clusterConfig{
+		minReplicas:     *defaultReplicas,
+		maxAutoReplicas: 20,
+		scaleUpRPS:      50,
+		scaleDownRPS:    10,
+		checkInterval:   2 * time.Second,
+		nodeTimeout:     10 * time.Second,
+		worker: models.ReplicaConfig{
+			Image: *workerBin,
+			HealthCheck: models.HealthCheckConfig{
+				Enabled: true, Interval: 2 * time.Second, Timeout: 2 * time.Second,
+				FailureThreshold: 3, Path: "/health",
+			},
+		},
+	}
 	ctrl := &Controller{
-		nodes:       make(map[string]*models.NodeInfo),
-		replicas:    make(map[string]*models.ReplicaInfo),
-		defaultReps: *defaultReplicas,
-		s3URL:       *s3URL,
-		workerBin:   *workerBin,
-		port:        *port,
+		nodes:    make(map[string]*models.NodeInfo),
+		replicas: make(map[string]*replicaState),
+		config:   config,
+		desired:  config.minReplicas,
+		client:   &http.Client{Timeout: 5 * time.Second},
 	}
-
-	// Load initial config from S3 if provided
-	if ctrl.s3URL != "" {
-		go ctrl.fetchS3ConfigLoop()
+	if *s3URL != "" {
+		go ctrl.fetchConfigLoop(*s3URL, config)
 	}
-
-	// Start background loops
 	go ctrl.healthCheckLoop()
-	go ctrl.autoScaleLoop()
 	go ctrl.rpsCalculatorLoop()
 
-	// HTTP handlers
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", ctrl.handleStatus)
 	mux.HandleFunc("/register", ctrl.handleRegister)
 	mux.HandleFunc("/scale", ctrl.handleScale)
 	mux.HandleFunc("/proxy/", ctrl.handleProxy)
 
-	addr := ":" + strconv.Itoa(*port)
-	log.Printf("Controller starting on %s", addr)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	srv := &http.Server{Addr: ":" + strconv.Itoa(*port), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- srv.ListenAndServe() }()
+	log.Printf("Controller starting on %s", srv.Addr)
 
-	srv := &http.Server{Addr: addr, Handler: mux}
-
-	// Graceful shutdown
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		log.Println("Shutting down...")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(ctx)
-	}()
-
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	select {
+	case err := <-serverDone:
 		log.Fatal(err)
+	case <-ctx.Done():
+		shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if err := srv.Shutdown(shutdown); err != nil {
+			log.Print(err)
+		}
 	}
 }
 
-// ===== S3 Config Fetching =====
-
-func (c *Controller) fetchS3ConfigLoop() {
+func (c *Controller) fetchConfigLoop(address string, defaults clusterConfig) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	c.fetchS3Config() // initial fetch
-	for range ticker.C {
-		c.fetchS3Config()
+	var previous clusterConfig
+	for {
+		config, err := c.fetchConfig(address, defaults)
+		if err != nil {
+			log.Printf("S3 config fetch failed: %v", err)
+		} else if !sameConfig(config, previous) {
+			c.mu.Lock()
+			c.config = config
+			c.desired = config.minReplicas
+			c.mu.Unlock()
+			previous = config
+		}
+		<-ticker.C
 	}
 }
 
-func (c *Controller) fetchS3Config() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+func sameConfig(a, b clusterConfig) bool {
+	return a.minReplicas == b.minReplicas && a.maxAutoReplicas == b.maxAutoReplicas &&
+		a.scaleUpRPS == b.scaleUpRPS && a.scaleDownRPS == b.scaleDownRPS &&
+		a.checkInterval == b.checkInterval && a.nodeTimeout == b.nodeTimeout &&
+		a.worker.HealthCheck == b.worker.HealthCheck
+}
 
-	req, _ := http.NewRequestWithContext(ctx, "GET", c.s3URL, nil)
-	resp, err := http.DefaultClient.Do(req)
+func (c *Controller) fetchConfig(address string, config clusterConfig) (clusterConfig, error) {
+	resp, err := c.client.Get(address)
 	if err != nil {
-		log.Printf("S3 config fetch failed: %v (using defaults)", err)
-		return
+		return config, err
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		log.Printf("S3 config fetch status: %d", resp.StatusCode)
-		return
+	if resp.StatusCode != http.StatusOK {
+		return config, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	body, _ := io.ReadAll(resp.Body)
-	var config struct {
+	data := struct {
 		DefaultReplicas int `json:"default_replicas"`
-	}
-	if err := json.Unmarshal(body, &config); err != nil {
-		log.Printf("S3 config parse error: %v", err)
-		return
+		Controller      struct {
+			MaxReplicas        int     `json:"max_replicas"`
+			ScaleUpRPS         float64 `json:"scale_up_threshold_rps_per_replica"`
+			ScaleDownRPS       float64 `json:"scale_down_threshold_rps_per_replica"`
+			CheckSeconds       int     `json:"health_check_interval_seconds"`
+			NodeTimeoutSeconds int     `json:"node_offline_timeout_seconds"`
+		} `json:"controller"`
+		Worker struct {
+			HealthCheck struct {
+				Enabled          bool   `json:"enabled"`
+				IntervalSeconds  int    `json:"interval_seconds"`
+				TimeoutSeconds   int    `json:"timeout_seconds"`
+				FailureThreshold int    `json:"failure_threshold"`
+				Path             string `json:"path"`
+			} `json:"health_check"`
+		} `json:"worker"`
+	}{}
+	data.DefaultReplicas = config.minReplicas
+	data.Controller.MaxReplicas = config.maxAutoReplicas
+	data.Controller.ScaleUpRPS = config.scaleUpRPS
+	data.Controller.ScaleDownRPS = config.scaleDownRPS
+	data.Controller.CheckSeconds = int(config.checkInterval / time.Second)
+	data.Controller.NodeTimeoutSeconds = int(config.nodeTimeout / time.Second)
+	data.Worker.HealthCheck.Enabled = config.worker.HealthCheck.Enabled
+	data.Worker.HealthCheck.IntervalSeconds = int(config.worker.HealthCheck.Interval / time.Second)
+	data.Worker.HealthCheck.TimeoutSeconds = int(config.worker.HealthCheck.Timeout / time.Second)
+	data.Worker.HealthCheck.FailureThreshold = config.worker.HealthCheck.FailureThreshold
+	data.Worker.HealthCheck.Path = config.worker.HealthCheck.Path
+
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data); err != nil {
+		return config, err
 	}
 
-	c.mu.Lock()
-	c.defaultReps = config.DefaultReplicas
-	c.mu.Unlock()
-	log.Printf("Updated default replicas from S3: %d", config.DefaultReplicas)
+	settings := data.Controller
+	check := data.Worker.HealthCheck
+	switch {
+	case data.DefaultReplicas < 0 || data.DefaultReplicas > maxManualReplicas:
+		return config, errors.New("invalid default_replicas")
+	case settings.MaxReplicas < 1 || settings.MaxReplicas > maxManualReplicas:
+		return config, errors.New("invalid max_replicas")
+	case settings.ScaleDownRPS < 0 || settings.ScaleUpRPS <= settings.ScaleDownRPS:
+		return config, errors.New("invalid scaling thresholds")
+	case settings.CheckSeconds < 1 || settings.CheckSeconds > 60 ||
+		settings.NodeTimeoutSeconds < 4 || settings.NodeTimeoutSeconds > 300:
+		return config, errors.New("invalid controller health intervals")
+	case check.IntervalSeconds < 1 || check.IntervalSeconds > 60 ||
+		check.TimeoutSeconds < 1 || check.TimeoutSeconds > 60 ||
+		check.FailureThreshold < 1 || check.FailureThreshold > 20 ||
+		check.Path == "" || check.Path[0] != '/':
+		return config, errors.New("invalid worker health settings")
+	}
+	config.minReplicas = data.DefaultReplicas
+	config.maxAutoReplicas = settings.MaxReplicas
+	config.scaleUpRPS = settings.ScaleUpRPS
+	config.scaleDownRPS = settings.ScaleDownRPS
+	config.checkInterval = time.Duration(settings.CheckSeconds) * time.Second
+	config.nodeTimeout = time.Duration(settings.NodeTimeoutSeconds) * time.Second
+	config.worker.HealthCheck = models.HealthCheckConfig{
+		Enabled: check.Enabled, Interval: time.Duration(check.IntervalSeconds) * time.Second,
+		Timeout: time.Duration(check.TimeoutSeconds) * time.Second, FailureThreshold: check.FailureThreshold,
+		Path: check.Path,
+	}
+	return config, nil
 }
-
-// ===== Health Check Loop =====
 
 func (c *Controller) healthCheckLoop() {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		c.checkNodes()
+	for {
+		c.expireNodes()
 		c.checkReplicas()
-		c.rebalanceIfNeeded()
+		c.reconcile()
+
+		c.mu.RLock()
+		interval := c.config.checkInterval
+		c.mu.RUnlock()
+		time.Sleep(interval)
 	}
 }
 
-func (c *Controller) checkNodes() {
-	c.mu.RLock()
-	nodes := make([]*models.NodeInfo, 0, len(c.nodes))
-	for _, n := range c.nodes {
-		nodes = append(nodes, n)
-	}
-	c.mu.RUnlock()
-
-	client := &http.Client{Timeout: 2 * time.Second}
-
-	for _, node := range nodes {
-		resp, err := client.Get("http://" + node.Address + "/replicas")
-		healthy := err == nil && resp.StatusCode == 200
-		if resp != nil {
-			resp.Body.Close()
-		}
-
-		c.mu.Lock()
-		if n, ok := c.nodes[node.ID]; ok {
-			if healthy {
-				n.Status = "healthy"
-				n.UpdatedAt = time.Now()
-			} else if n.Status != "offline" {
-				log.Printf("Node %s became unhealthy", node.ID)
-				n.Status = "unhealthy"
-			}
-			// If node is offline for too long, mark offline and reschedule
-			if time.Since(n.UpdatedAt) > 10*time.Second && n.Status != "offline" {
-				log.Printf("Node %s offline, rescheduling replicas", node.ID)
-				n.Status = "offline"
-				c.rescheduleReplicasLocked(node.ID)
+func (c *Controller) expireNodes() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	for _, node := range c.nodes {
+		if now.Sub(node.UpdatedAt) > c.config.nodeTimeout && node.Status != "offline" {
+			log.Printf("Node %s offline", node.ID)
+			node.Status = "offline"
+			for id, rep := range c.replicas {
+				if rep.NodeID == node.ID {
+					delete(c.replicas, id)
+				}
 			}
 		}
-		c.mu.Unlock()
 	}
+	c.updateProxyTargetsLocked()
 }
 
 func (c *Controller) checkReplicas() {
-	c.mu.RLock()
-	replicas := make([]*models.ReplicaInfo, 0, len(c.replicas))
-	for _, r := range c.replicas {
-		replicas = append(replicas, r)
+	type probe struct {
+		id      string
+		address *url.URL
+		timeout time.Duration
 	}
-	c.mu.RUnlock()
-
-	client := &http.Client{Timeout: 2 * time.Second}
-
-	for _, rep := range replicas {
-		// Find node for this replica
-		c.mu.RLock()
+	c.mu.Lock()
+	var probes []probe
+	for id, rep := range c.replicas {
 		node := c.nodes[rep.NodeID]
-		c.mu.RUnlock()
-		if node == nil || node.Status == "offline" {
-			continue // will be handled by node check
-		}
-
-		resp, err := client.Get(fmt.Sprintf("http://%s:%d/health", node.Address, rep.Port))
-		healthy := err == nil && resp.StatusCode == 200
-		if resp != nil {
-			resp.Body.Close()
-		}
-
-		c.mu.Lock()
-		if r, ok := c.replicas[rep.ID]; ok {
-			if !healthy && r.Status == models.ReplicaStatusRunning {
-				log.Printf("Replica %s on node %s failed health check", rep.ID, rep.NodeID)
-				r.Status = models.ReplicaStatusFailed
-				go c.restartReplicaLocked(rep.ID)
-			}
-		}
-		c.mu.Unlock()
-	}
-}
-
-func (c *Controller) rebalanceIfNeeded() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Count replicas per healthy node
-	nodeReplicaCount := make(map[string]int)
-	for _, r := range c.replicas {
-		if n, ok := c.nodes[r.NodeID]; ok && n.Status == "healthy" {
-			nodeReplicaCount[r.NodeID]++
+		check := rep.Config.HealthCheck
+		if node != nil && rep.Status == models.ReplicaStatusRunning && check.Enabled &&
+			time.Since(rep.lastHealthCheck) >= check.Interval {
+			rep.lastHealthCheck = time.Now()
+			address := workerURL(node.Address, rep.Port)
+			address.Path = check.Path
+			probes = append(probes, probe{id, address, check.Timeout})
 		}
 	}
-
-	// Ensure minimum replicas
-	healthyNodes := 0
-	for _, n := range c.nodes {
-		if n.Status == "healthy" {
-			healthyNodes++
-		}
-	}
-
-	targetTotal := c.defaultReps
-	if healthyNodes > 0 {
-		targetTotal = c.defaultReps
-	}
-
-	currentRunning := 0
-	for _, r := range c.replicas {
-		if r.Status == models.ReplicaStatusRunning {
-			currentRunning++
-		}
-	}
-
-	if currentRunning < targetTotal && healthyNodes > 0 {
-		// Need more replicas
-		for i := currentRunning; i < targetTotal; i++ {
-			c.createReplicaLocked()
-		}
-	}
-}
-
-func (c *Controller) rescheduleReplicasLocked(offlineNodeID string) {
-	for _, rep := range c.replicas {
-		if rep.NodeID == offlineNodeID && rep.Status == models.ReplicaStatusRunning {
-			log.Printf("Rescheduling replica %s from offline node %s", rep.ID, offlineNodeID)
-			rep.Status = models.ReplicaStatusStopped
-			go c.restartReplicaLocked(rep.ID)
-		}
-	}
-}
-
-func (c *Controller) restartReplicaLocked(replicaID string) {
-	// Small delay to avoid thundering herd
-	time.Sleep(time.Duration(rand.Intn(500)) * time.Millisecond)
-
-	c.mu.Lock()
-	rep, ok := c.replicas[replicaID]
-	if !ok {
-		c.mu.Unlock()
-		return
-	}
-	oldNodeID := rep.NodeID
-	config := rep.Config
 	c.mu.Unlock()
 
-	// Create new replica (will pick best node)
-	newRep := c.createReplicaWithConfig(config)
-	if newRep != "" {
-		log.Printf("Restarted replica %s as %s", replicaID, newRep)
-	}
-}
-
-// ===== Replica Creation =====
-
-func (c *Controller) createReplicaLocked() string {
-	return c.createReplicaWithConfig(models.ReplicaConfig{
-		Image: c.workerBin,
-		Args:  []string{},
-		Env:   map[string]string{},
-		HealthCheck: models.HealthCheckConfig{
-			Enabled:          true,
-			Interval:         5 * time.Second,
-			Timeout:          2 * time.Second,
-			FailureThreshold: 3,
-			Path:             "/health",
-		},
-	})
-}
-
-func (c *Controller) createReplicaWithConfig(config models.ReplicaConfig) string {
-	c.mu.RLock()
-	// Find healthy node with fewest replicas
-	type nodeCount struct {
-		id    string
-		count int
-	}
-	var candidates []nodeCount
-	for id, n := range c.nodes {
-		if n.Status == "healthy" {
-			count := 0
-			for _, r := range c.replicas {
-				if r.NodeID == id && r.Status == models.ReplicaStatusRunning {
-					count++
+	var pending sync.WaitGroup
+	for _, p := range probes {
+		pending.Add(1)
+		go func(p probe) {
+			defer pending.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.address.String(), nil)
+			healthy := false
+			if err == nil {
+				resp, err := c.client.Do(req)
+				if err == nil {
+					healthy = resp.StatusCode == http.StatusOK
+					resp.Body.Close()
 				}
 			}
-			candidates = append(candidates, nodeCount{id, count})
+
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			rep := c.replicas[p.id]
+			if rep == nil || rep.Status != models.ReplicaStatusRunning {
+				return
+			}
+			if healthy {
+				rep.healthMisses = 0
+				return
+			}
+			rep.healthMisses++
+			if rep.healthMisses >= rep.Config.HealthCheck.FailureThreshold {
+				rep.Status = models.ReplicaStatusFailed
+				c.updateProxyTargetsLocked()
+			}
+		}(p)
+	}
+	pending.Wait()
+}
+
+func (c *Controller) rpsCalculatorLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	last := time.Now()
+	for now := range ticker.C {
+		rps := float64(c.rpsCounter.Swap(0)) / now.Sub(last).Seconds()
+		last = now
+
+		c.mu.Lock()
+		running := 0
+		active := 0
+		for _, rep := range c.replicas {
+			switch rep.Status {
+			case models.ReplicaStatusRunning:
+				running++
+				active++
+			case models.ReplicaStatusStarting:
+				active++
+			}
 		}
-	}
-	c.mu.RUnlock()
-
-	if len(candidates) == 0 {
-		log.Println("No healthy nodes available for new replica")
-		return ""
-	}
-
-	// Sort by count (simple selection of minimum)
-	best := candidates[0]
-	for _, nc := range candidates {
-		if nc.count < best.count {
-			best = nc
+		if running > 0 && active == running && active == c.desired {
+			load := rps / float64(running)
+			switch {
+			case load > c.config.scaleUpRPS && c.desired < c.config.maxAutoReplicas:
+				c.desired++
+			case load < c.config.scaleDownRPS && c.desired > c.config.minReplicas:
+				c.desired--
+			}
 		}
+		c.mu.Unlock()
 	}
+}
 
-	replicaID := fmt.Sprintf("rep-%d-%d", time.Now().UnixNano(), rand.Intn(10000))
+func (c *Controller) reconcile() {
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
 
-	// Call agent to start replica
-	agentAddr := ""
 	c.mu.RLock()
-	if n, ok := c.nodes[best.id]; ok {
-		agentAddr = n.Address
+	var failed []string
+	for id, rep := range c.replicas {
+		if rep.Status == models.ReplicaStatusFailed {
+			failed = append(failed, id)
+		}
 	}
 	c.mu.RUnlock()
-
-	if agentAddr == "" {
-		return ""
+	for _, id := range failed {
+		c.stopReplica(id, true)
 	}
 
-	reqBody := map[string]any{
-		"replica_id": replicaID,
-		"config":     config,
+	for {
+		c.mu.RLock()
+		counts := make(map[string]int, len(c.nodes))
+		total := 0
+		for _, rep := range c.replicas {
+			if rep.Status == models.ReplicaStatusStarting || rep.Status == models.ReplicaStatusRunning {
+				counts[rep.NodeID]++
+				total++
+			}
+		}
+
+		desired := c.desired
+		config := c.config.worker
+		var node models.NodeInfo
+		var stopID string
+		if total < desired {
+			for id, candidate := range c.nodes {
+				if candidate.Status == "healthy" && (node.ID == "" || counts[id] < counts[node.ID]) {
+					node = *candidate
+				}
+			}
+		} else if total > desired {
+			var stopReplica *replicaState
+			for _, rep := range c.replicas {
+				if rep.Status != models.ReplicaStatusRunning && rep.Status != models.ReplicaStatusStarting {
+					continue
+				}
+				if stopReplica == nil || counts[rep.NodeID] > counts[stopReplica.NodeID] {
+					stopReplica = rep
+				}
+			}
+			if stopReplica != nil {
+				stopID = stopReplica.ID
+			}
+		}
+		c.mu.RUnlock()
+
+		switch {
+		case node.ID != "":
+			if !c.startReplica(node, config) {
+				return
+			}
+		case stopID != "":
+			if !c.stopReplica(stopID, false) {
+				return
+			}
+		default:
+			return
+		}
 	}
-	body, _ := json.Marshal(reqBody)
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	req, _ := http.NewRequestWithContext(ctx, "POST", "http://"+agentAddr+"/start", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		log.Printf("Failed to start replica on agent %s: %v", agentAddr, err)
-		return ""
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		log.Printf("Agent returned error: %d", resp.StatusCode)
-		return ""
-	}
-
+func (c *Controller) startReplica(node models.NodeInfo, config models.ReplicaConfig) bool {
+	id := fmt.Sprintf("rep-%d", time.Now().UnixNano())
 	var result struct {
 		ReplicaID string `json:"replica_id"`
 		Port      int    `json:"port"`
 		PID       int    `json:"pid"`
 	}
-	json.NewDecoder(resp.Body).Decode(&result)
-
-	// Register replica locally
-	c.mu.Lock()
-	c.replicas[replicaID] = &models.ReplicaInfo{
-		ID:        replicaID,
-		NodeID:    best.id,
-		Port:      result.Port,
-		PID:       result.PID,
-		Status:    models.ReplicaStatusStarting,
-		StartedAt: time.Now(),
-		Config:    config,
+	status, err := c.postAgent(node.Address, "/start", models.StartReplicaRequest{
+		ReplicaID: id, Config: config,
+	}, &result)
+	if err != nil || status != http.StatusOK || result.ReplicaID != id ||
+		result.Port < 1 || result.Port > 65535 || result.PID < 1 {
+		log.Printf("Failed to start replica on %s: HTTP %d, %v", node.ID, status, err)
+		return false
 	}
-	c.mu.Unlock()
 
-	// Update proxy targets
-	c.updateProxyTargets()
-
-	return replicaID
-}
-
-// ===== Auto-scaling based on RPS =====
-
-func (c *Controller) rpsCalculatorLoop() {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		current := atomic.LoadUint64(&c.rpsCounter)
-		rps := current - atomic.LoadUint64(&c.lastRPS)
-		atomic.StoreUint64(&c.lastRPS, current)
-
-		c.mu.Lock()
-		running := 0
-		for _, r := range c.replicas {
-			if r.Status == models.ReplicaStatusRunning {
-				running++
-			}
-		}
-		c.mu.Unlock()
-
-		// Scale up if RPS per replica > 50
-		// Scale down if RPS per replica < 10 (but not below default)
-		if running > 0 {
-			rpsPerRep := float64(rps) / float64(running)
-			if rpsPerRep > 50 && running < 20 {
-				log.Printf("High load: %.1f RPS/replica, scaling up", rpsPerRep)
-				c.createReplicaLocked()
-			} else if rpsPerRep < 10 && running > c.defaultReps {
-				log.Printf("Low load: %.1f RPS/replica, scaling down", rpsPerRep)
-				c.scaleDownOne()
-			}
-		}
-	}
-}
-
-func (c *Controller) scaleDownOne() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	// Find a replica to stop (prefer nodes with more replicas)
-	type nodeCount struct {
-		id    string
-		count int
-		reps  []string
+	current := c.nodes[node.ID]
+	if current == nil || current.Status == "offline" || current.Address != node.Address {
+		return false
 	}
-	nodeMap := make(map[string]*nodeCount)
-	for id, r := range c.replicas {
-		if r.Status == models.ReplicaStatusRunning {
-			nc := nodeMap[r.NodeID]
-			if nc == nil {
-				nc = &nodeCount{id: r.NodeID}
-				nodeMap[r.NodeID] = nc
-			}
-			nc.count++
-			nc.reps = append(nc.reps, id)
-		}
+	if rep := c.replicas[id]; rep != nil {
+		rep.Config = config
+	} else {
+		c.replicas[id] = &replicaState{ReplicaInfo: models.ReplicaInfo{
+			ID: id, NodeID: node.ID, Port: result.Port, PID: result.PID,
+			Status: models.ReplicaStatusStarting, StartedAt: time.Now(), Config: config,
+		}}
 	}
-
-	var target *nodeCount
-	for _, nc := range nodeMap {
-		if target == nil || nc.count > target.count {
-			target = nc
-		}
-	}
-
-	if target != nil && len(target.reps) > 0 {
-		repID := target.reps[0]
-		if rep, ok := c.replicas[repID]; ok {
-			rep.Status = models.ReplicaStatusStopping
-			go c.stopReplicaOnAgent(rep.NodeID, repID)
-		}
-	}
+	return true
 }
 
-func (c *Controller) stopReplicaOnAgent(nodeID, replicaID string) {
-	c.mu.RLock()
-	node := c.nodes[nodeID]
-	c.mu.RUnlock()
-
+func (c *Controller) stopReplica(id string, force bool) bool {
+	c.mu.Lock()
+	rep := c.replicas[id]
+	if rep == nil || rep.Status == models.ReplicaStatusStopping {
+		c.mu.Unlock()
+		return true
+	}
+	node := c.nodes[rep.NodeID]
 	if node == nil {
-		return
+		c.mu.Unlock()
+		return false
 	}
-
-	reqBody := map[string]any{
-		"replica_id": replicaID,
-		"force":      false,
-	}
-	body, _ := json.Marshal(reqBody)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	req, _ := http.NewRequestWithContext(ctx, "POST", "http://"+node.Address+"/stop", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		log.Printf("Failed to stop replica %s: %v", replicaID, err)
-		return
-	}
-	resp.Body.Close()
-
-	// Wait a bit then clean up
-	time.Sleep(2 * time.Second)
-	c.mu.Lock()
-	delete(c.replicas, replicaID)
+	address := node.Address
+	previous := rep.Status
+	rep.Status = models.ReplicaStatusStopping
 	c.updateProxyTargetsLocked()
 	c.mu.Unlock()
+
+	status, err := c.postAgent(address, "/stop", models.StopReplicaRequest{ReplicaID: id, Force: force}, nil)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil && (status == http.StatusOK || status == http.StatusNotFound) {
+		if status == http.StatusNotFound && c.replicas[id] == rep {
+			delete(c.replicas, id)
+		}
+		return true
+	}
+
+	if c.replicas[id] == rep {
+		rep.Status = previous
+		c.updateProxyTargetsLocked()
+	}
+	log.Printf("Failed to stop replica %s: HTTP %d, %v", id, status, err)
+	return false
 }
 
-// ===== Proxy Target Management =====
+func (c *Controller) postAgent(address, path string, payload, result any) (int, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return 0, err
+	}
+	target := url.URL{Scheme: "http", Host: address, Path: path}
+	resp, err := c.client.Post(target.String(), "application/json", bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK && result != nil {
+		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(result)
+	}
+	return resp.StatusCode, err
+}
 
-func (c *Controller) updateProxyTargets() {
-	c.mu.Lock()
-	c.updateProxyTargetsLocked()
-	c.mu.Unlock()
+func workerURL(agentAddress string, port int) *url.URL {
+	host, _, _ := net.SplitHostPort(agentAddress)
+	return &url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(port))}
 }
 
 func (c *Controller) updateProxyTargetsLocked() {
-	targets := make([]*url.URL, 0)
+	targets := make([]*url.URL, 0, len(c.replicas))
 	for _, rep := range c.replicas {
-		if rep.Status == models.ReplicaStatusRunning {
-			c.mu.RLock()
-			node := c.nodes[rep.NodeID]
-			c.mu.RUnlock()
-			if node != nil && node.Status == "healthy" {
-				u, _ := url.Parse(fmt.Sprintf("http://%s:%d", node.Address, rep.Port))
-				targets = append(targets, u)
-			}
+		node := c.nodes[rep.NodeID]
+		if rep.Status == models.ReplicaStatusRunning && node != nil && node.Status == "healthy" {
+			targets = append(targets, workerURL(node.Address, rep.Port))
 		}
 	}
 	c.proxyTargets = targets
-	log.Printf("Proxy targets updated: %d replicas", len(targets))
 }
-
-// ===== HTTP Handlers =====
 
 func (c *Controller) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-
 	nodes := make([]models.NodeInfo, 0, len(c.nodes))
-	for _, n := range c.nodes {
-		nodes = append(nodes, *n)
+	for _, node := range c.nodes {
+		nodes = append(nodes, *node)
 	}
-
 	replicas := make([]models.ReplicaInfo, 0, len(c.replicas))
 	for _, rep := range c.replicas {
-		replicas = append(replicas, *rep)
+		replicas = append(replicas, rep.ReplicaInfo)
 	}
-
-	state := models.ClusterState{
-		Nodes:     nodes,
-		Replicas:  replicas,
-		UpdatedAt: time.Now(),
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(state)
+	c.mu.RUnlock()
+	writeJSON(w, models.ClusterState{Nodes: nodes, Replicas: replicas, UpdatedAt: time.Now()})
 }
 
 func (c *Controller) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -577,61 +540,84 @@ func (c *Controller) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
-	var req struct {
-		NodeID   string `json:"node_id"`
-		Address  string `json:"address"`
-		Replicas []struct {
-			ID        string `json:"id"`
-			Port      int    `json:"port"`
-			PID       int    `json:"pid"`
-			Status    string `json:"status"`
-			StartedAt string `json:"started_at"`
-		} `json:"replicas"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	var report models.AgentReport
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&report); err != nil ||
+		report.NodeID == "" || !validAgentAddress(report.Address) {
+		http.Error(w, "invalid registration", http.StatusBadRequest)
 		return
 	}
+	seen := make(map[string]bool, len(report.Replicas))
+	for _, rep := range report.Replicas {
+		if rep.ID == "" || seen[rep.ID] || rep.Port < 1 || rep.Port > 65535 || rep.PID < 1 {
+			http.Error(w, "invalid replica report", http.StatusBadRequest)
+			return
+		}
+		switch rep.Status {
+		case models.ReplicaStatusStarting, models.ReplicaStatusRunning, models.ReplicaStatusStopping, models.ReplicaStatusFailed:
+		default:
+			http.Error(w, "invalid replica status", http.StatusBadRequest)
+			return
+		}
+		seen[rep.ID] = true
+	}
 
+	now := time.Now()
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Update or create node
-	node, exists := c.nodes[req.NodeID]
-	if !exists {
-		node = &models.NodeInfo{
-			ID:        req.NodeID,
-			Address:   req.Address,
-			Status:    "healthy",
-			StartedAt: time.Now(),
+	for id := range seen {
+		if rep := c.replicas[id]; rep != nil && rep.NodeID != report.NodeID {
+			c.mu.Unlock()
+			http.Error(w, "replica belongs to another node", http.StatusConflict)
+			return
 		}
-		c.nodes[req.NodeID] = node
-		log.Printf("New node registered: %s at %s", req.NodeID, req.Address)
 	}
-	node.Address = req.Address
+	node := c.nodes[report.NodeID]
+	if node == nil {
+		node = &models.NodeInfo{ID: report.NodeID, StartedAt: now}
+		c.nodes[report.NodeID] = node
+		log.Printf("New node registered: %s at %s", report.NodeID, report.Address)
+	}
+	node.Address = report.Address
 	node.Status = "healthy"
-	node.UpdatedAt = time.Now()
+	node.UpdatedAt = now
 
-	// Register replicas from agent
-	for _, r := range req.Replicas {
-		startedAt, _ := time.Parse(time.RFC3339, r.StartedAt)
-		rep := &models.ReplicaInfo{
-			ID:        r.ID,
-			NodeID:    req.NodeID,
-			Port:      r.Port,
-			PID:       r.PID,
-			Status:    models.ReplicaStatus(r.Status),
-			StartedAt: startedAt,
+	for _, update := range report.Replicas {
+		rep := c.replicas[update.ID]
+		if rep == nil {
+			rep = &replicaState{ReplicaInfo: models.ReplicaInfo{
+				ID: update.ID, NodeID: node.ID, Config: c.config.worker,
+			}}
+			c.replicas[update.ID] = rep
 		}
-		c.replicas[r.ID] = rep
+		rep.Port = update.Port
+		rep.PID = update.PID
+		rep.StartedAt = update.StartedAt
+		rep.reported = true
+		if rep.Status != models.ReplicaStatusStopping &&
+			(rep.Status != models.ReplicaStatusFailed || update.Status == models.ReplicaStatusStopping) {
+			rep.Status = update.Status
+		}
 	}
-
+	for id, rep := range c.replicas {
+		if rep.NodeID == node.ID && !seen[id] && (rep.reported || now.Sub(rep.StartedAt) > startupGrace) {
+			delete(c.replicas, id)
+		}
+	}
 	c.updateProxyTargetsLocked()
+	c.mu.Unlock()
+	writeJSON(w, map[string]string{"status": "ok"})
+}
 
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+func validAgentAddress(address string) bool {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil || host == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portText)
+	target := url.URL{Scheme: "http", Host: address}
+	parsed, parseErr := url.Parse(target.String())
+	return err == nil && port > 0 && port <= 65535 && parseErr == nil &&
+		parsed.Host == address && parsed.User == nil && parsed.Path == "" &&
+		parsed.RawQuery == "" && parsed.Fragment == ""
 }
 
 func (c *Controller) handleScale(w http.ResponseWriter, r *http.Request) {
@@ -639,77 +625,59 @@ func (c *Controller) handleScale(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
 	var req struct {
-		Replicas int `json:"replicas"`
+		Replicas *int `json:"replicas"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || req.Replicas == nil {
+		http.Error(w, "replicas required", http.StatusBadRequest)
 		return
 	}
-
-	if req.Replicas < 0 || req.Replicas > 50 {
+	if *req.Replicas < 0 || *req.Replicas > maxManualReplicas {
 		http.Error(w, "replicas must be between 0 and 50", http.StatusBadRequest)
 		return
 	}
 
 	c.mu.Lock()
-	c.defaultReps = req.Replicas
-	currentRunning := 0
-	for _, r := range c.replicas {
-		if r.Status == models.ReplicaStatusRunning {
-			currentRunning++
+	c.config.minReplicas = *req.Replicas
+	c.desired = *req.Replicas
+	running := 0
+	for _, rep := range c.replicas {
+		if rep.Status == models.ReplicaStatusRunning {
+			running++
 		}
 	}
 	c.mu.Unlock()
-
-	// Scale up
-	for i := currentRunning; i < req.Replicas; i++ {
-		c.createReplicaLocked()
-	}
-
-	// Scale down (handled by auto-scale loop, but we can trigger immediate)
-	if currentRunning > req.Replicas {
-		for i := currentRunning; i > req.Replicas; i-- {
-			c.scaleDownOne()
-		}
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
-		"target_replicas": req.Replicas,
-		"current_running": currentRunning,
-	})
+	writeJSON(w, map[string]int{"target_replicas": *req.Replicas, "current_running": running})
 }
 
 func (c *Controller) handleProxy(w http.ResponseWriter, r *http.Request) {
-	atomic.AddUint64(&c.rpsCounter, 1)
-
+	c.rpsCounter.Add(1)
 	c.mu.RLock()
 	targets := c.proxyTargets
 	c.mu.RUnlock()
-
 	if len(targets) == 0 {
 		http.Error(w, "no healthy replicas available", http.StatusServiceUnavailable)
 		return
 	}
 
-	// Round-robin
-	idx := atomic.AddUint32(&c.proxyIndex, 1) % uint32(len(targets))
-	target := targets[idx]
-
-	// Create reverse proxy
+	index := (c.proxyIndex.Add(1) - 1) % uint64(len(targets))
+	target := targets[index]
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		log.Printf("Proxy error to %s: %v", target.Host, err)
 		http.Error(w, "upstream error", http.StatusBadGateway)
 	}
 
-	// Rewrite path to strip /proxy prefix
 	r.URL.Path = r.URL.Path[len("/proxy"):]
-	if r.URL.Path == "" {
-		r.URL.Path = "/"
+	if strings.HasPrefix(r.URL.RawPath, "/proxy/") {
+		r.URL.RawPath = r.URL.RawPath[len("/proxy"):]
+	} else {
+		r.URL.RawPath = ""
 	}
-
 	proxy.ServeHTTP(w, r)
+}
+
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(value)
 }

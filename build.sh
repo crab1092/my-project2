@@ -5,6 +5,7 @@
 set -e
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${PROJECT_ROOT}"
 BUILD_DIR="${PROJECT_ROOT}/bin"
 VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 'dev')}"
 BUILD_TIME="$(date -u '+%Y-%m-%d_%H:%M:%S')"

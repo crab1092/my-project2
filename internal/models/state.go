@@ -7,8 +7,8 @@ import (
 // NodeInfo представляет информацию о ноде (сервере) в кластере.
 type NodeInfo struct {
 	ID        string    `json:"id"`
-	Address   string    `json:"address"`   // host:port для связи с агентом
-	Status    string    `json:"status"`    // "healthy", "unhealthy", "draining"
+	Address   string    `json:"address"` // host:port для связи с агентом
+	Status    string    `json:"status"`  // "healthy", "unhealthy", "draining"
 	StartedAt time.Time `json:"started_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -92,7 +92,7 @@ type ReplicaEvent struct {
 
 // StartReplicaRequest — запрос на запуск реплики от Контроллера к Агенту.
 type StartReplicaRequest struct {
-	ReplicaID string       `json:"replica_id"`
+	ReplicaID string        `json:"replica_id"`
 	Config    ReplicaConfig `json:"config"`
 }
 
@@ -100,4 +100,18 @@ type StartReplicaRequest struct {
 type StopReplicaRequest struct {
 	ReplicaID string `json:"replica_id"`
 	Force     bool   `json:"force"` // true = SIGKILL, false = SIGTERM
+}
+
+type AgentReport struct {
+	NodeID   string          `json:"node_id"`
+	Address  string          `json:"address"`
+	Replicas []ReplicaReport `json:"replicas"`
+}
+
+type ReplicaReport struct {
+	ID        string        `json:"id"`
+	Port      int           `json:"port"`
+	PID       int           `json:"pid"`
+	Status    ReplicaStatus `json:"status"`
+	StartedAt time.Time     `json:"started_at"`
 }

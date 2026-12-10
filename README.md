@@ -5,7 +5,7 @@
 ## Архитектура
 
 ```
-┌─────────────┐     HTTP/JSON      ┌─────────────┐     os/exec      ┌─────────────┐
+┌─────────────┐     HTTP/JSON      ┌─────────────┐    HTTP/JSON      ┌─────────────┐
 │  Client     │ ◄─────────────────► │ Controller  │ ◄──────────────► │   Agent     │
 │  (curl)     │   /proxy, /status  │  :8080      │   /start,/stop   │  :9090      │
 └─────────────┘                    └──────┬──────┘                  └──────┬──────┘
@@ -77,7 +77,7 @@ chmod +x build.sh
 # 3. В другом терминале — агент
 ./bin/agent --port 9090 --controller localhost:8080 --worker-bin ./bin/worker
 
-# 4. Тесты
+# 4. Дождитесь появления реплик со статусом running в /status, затем проверьте API
 curl http://localhost:8080/status | jq
 curl -X POST http://localhost:8080/scale -d '{"replicas":5}' -H "Content-Type: application/json"
 curl http://localhost:8080/proxy/health
@@ -127,12 +127,12 @@ mc share download --expire 24h local/my-project-config/config.json
 # → https://vm1-ip:9000/my-project-config/config.json?X-Amz-...
 ```
 
-**Запуск контроллера с S3:**
+**Запуск контроллера с S3.** Подставьте полный подписанный URL из вывода `mc share download`. Включите в URL адрес, доступный контроллеру.
 ```bash
 ./controller \
   --port 8080 \
   --default-replicas 2 \
-  --s3-url "http://localhost:9000/my-project-config/config.json" \
+  --s3-url "<PRESIGNED_URL>" \
   --worker-bin ./worker
 ```
 
@@ -148,9 +148,7 @@ sudo ufw allow ssh
 sudo ufw allow from <VM1_IP> to any port 9090
 
 # Воркеры (10000-11000) доступны ТОЛЬКО из локальной сети (для меж-VM связи)
-sudo ufw allow from <VM1_IP> to any port 10000:11000
-sudo ufw allow from <VM2_IP> to any port 10000:11000  # если VM2↔VM3
-sudo ufw allow from <VM3_IP> to any port 10000:11000
+sudo ufw allow from <VM1_IP> to any port 10000:11000 proto tcp
 
 # Включение
 sudo ufw enable
@@ -166,6 +164,7 @@ sudo ufw status numbered
 ./agent \
   --port 9090 \
   --controller <VM1_IP>:8080 \
+  --advertise-host <IP_ЭТОЙ_ВМ> \
   --worker-bin ./worker
 ```
 
@@ -175,7 +174,7 @@ sudo ufw status numbered
 
 ### Сценарий 1: Старт кластера
 ```bash
-# Проверить статус — должно быть 2 реплики (default-replicas)
+# Дождаться целевого числа реплик (из config.json или --default-replicas)
 curl -s http://<VM1_IP>:8080/status | jq '.replicas[] | {id, node_id, port, status}'
 ```
 
@@ -185,8 +184,8 @@ curl -s -X POST http://<VM1_IP>:8080/scale \
   -H "Content-Type: application/json" \
   -d '{"replicas": 5}' | jq
 
-# Проверить
-curl -s http://<VM1_IP>:8080/status | jq '.replicas | length'
+# Дождаться пяти работающих реплик
+curl -s http://<VM1_IP>:8080/status | jq '[.replicas[] | select(.status=="running")] | length'
 ```
 
 ### Сценарий 3: Ручной Scale Down
@@ -204,7 +203,7 @@ curl -s http://<VM1_IP>:8080/status | jq '.replicas[] | select(.status=="running
 # 2. Убить его на соответствующей VM (VM2 или VM3)
 kill -9 <PID>
 
-# 3. Через 2-4 сек контроллер поднимет новый
+# 3. После следующей регистрации агента контроллер запустит замену
 watch -n 1 'curl -s http://<VM1_IP>:8080/status | jq ".replicas[] | {id, status}"'
 ```
 
@@ -213,7 +212,7 @@ watch -n 1 'curl -s http://<VM1_IP>:8080/status | jq ".replicas[] | {id, status}
 # 1. Остановить агент на VM2
 pkill -f "agent --port 9090"
 
-# 2. Контроллер пометит ноду offline через 10 сек
+# 2. Контроллер пометит ноду offline примерно через 10 сек после последней регистрации
 # 3. Реплики с VM2 переедут на VM3
 watch -n 1 'curl -s http://<VM1_IP>:8080/status | jq ".nodes[] | {id, status}"'
 watch -n 1 'curl -s http://<VM1_IP>:8080/status | jq ".replicas[] | {id, node_id, status}"'
@@ -222,7 +221,7 @@ watch -n 1 'curl -s http://<VM1_IP>:8080/status | jq ".replicas[] | {id, node_id
 ### Сценарий 6: Ввод новой ноды
 ```bash
 # На VM4 (новая) запустить агент
-./agent --port 9090 --controller <VM1_IP>:8080 --worker-bin ./worker
+./agent --port 9090 --controller <VM1_IP>:8080 --advertise-host <VM4_IP> --worker-bin ./worker
 
 # Контроллер увидит её через 3 сек (register)
 # Новые реплики начнут балансироваться на неё (least-loaded)
@@ -271,13 +270,15 @@ my-project/
 | `--port` | 8080 | HTTP порт |
 | `--default-replicas` | 2 | Целевое кол-во реплик |
 | `--s3-url` | "" | URL JSON-конфига в S3/MinIO |
-| `--worker-bin` | ./worker | Путь к бинарнику воркера |
+| `--worker-bin` | ./worker | Имя бинарника в метаданных реплики |
 
 ### Agent
 | Флаг | По умолчанию | Описание |
 |------|--------------|----------|
 | `--port` | 9090 | HTTP порт агента |
 | `--controller` | (обязательный) | Адрес контроллера `host:port` |
+| `--advertise-host` | localhost | IP-адрес или имя агента, доступное контроллеру. Для отдельной ВМ укажите её адрес |
+| `--node-id` | агентский адрес с префиксом `agent-` | Уникальный идентификатор узла |
 | `--worker-bin` | ./worker | Путь к бинарнику воркера |
 
 ### Worker
@@ -286,6 +287,12 @@ my-project/
 | `--port` | (обязательный) | Порт воркера |
 
 ---
+
+## Конфигурация
+
+Контроллер читает из `config.json` минимальное число реплик, пороги и верхнюю границу автоскейлинга, интервалы проверки и настройки health check для новых воркеров. Порты слушателей и путь к исполняемому файлу воркера задаются флагами соответствующих процессов. Лимиты CPU и памяти в этой учебной реализации не применяются.
+
+`POST /scale` меняет целевое число реплик. Процессы запускаются и останавливаются на следующей итерации контроллера. Поле `current_running` показывает число готовых реплик на момент запроса.
 
 ## Особенности реализации
 
